@@ -256,6 +256,9 @@ migrating_active() {
   return 1
 }
 
+# bench_active: an SD card test (sd-bench.sh) is running
+bench_active() { [ -n "$(role_pid bench-job)" ]; }
+
 # toast <text> [pkg]: show a toast with the app_process helper; with <pkg>, "{app}" becomes its label.
 # On failure the helper's exception (or the reason) goes to the log.
 toast() {
@@ -604,7 +607,8 @@ mphase() {
 cancelled() { [ -f "$RUN/mcancel.$MIG_PKG" ]; }
 
 migrate_unlock() {  # stop the guard and drop the migration lock; safe to call twice
-  [ -n "$GUARD" ] && kill "$GUARD" 2>/dev/null
+  # -9: on Android, a TERM for the guard can also set off our own TERM trap when we run in the background
+  [ -n "$GUARD" ] && kill -9 "$GUARD" 2>/dev/null
   GUARD=
   [ -n "$MIG_PKG" ] && rm -f "$RUN/migrating.$MIG_PKG" "$RUN/mguard.$MIG_PKG" "$RUN/mcancel.$MIG_PKG" \
     "$DATA_DIR/migration.$MIG_PKG"
@@ -708,6 +712,7 @@ job_alive() {  # job_alive <pkg>: the detached `migrate --bg` job of <pkg> is st
 # starts at the same moment can't both pass the check. The lock is released by itself if the process dies.
 migrate_claim() {
   local i=0
+  bench_active && { echo "an SD card test is running; wait for it or cancel it first"; return 1; }
   exec 7>"$RUN/mlock.$1"
   # busybox/toybox flock have no -w, so wait up to 10 s by retrying -n
   until lock_fd 7; do
@@ -740,6 +745,7 @@ cmd_start() {
   while [ -z "$(sd_uuid)" ] && [ $i -lt 90 ]; do sleep 2; i=$((i + 1)); done
   [ -n "$(sd_uuid)" ] || log "no SD card mounted after 180s"
   recover_migrations
+  bench_active || rm -f /mnt/media_rw/*/.sd-redirect-test.tmp*  # left by an SD card test cut off by a reboot
   pin_legacy
   while read -r p u; do
     [ -n "$p" ] && [ "$u" != - ] || continue
@@ -1334,6 +1340,7 @@ cmd_reset() {
     p=${f#"$RUN"/migrating.}
     migrating_active "$p" && { echo "a migration of $p is running; cancel it first"; return 1; }
   done
+  bench_active && { echo "an SD card test is running; cancel it first"; return 1; }
   stop_daemon  # first, so it can't re-mount the apps stopped below
   while read -r p u; do
     [ -n "$p" ] || continue
@@ -1522,7 +1529,8 @@ EOF
       fi
     done
   done
-  printf ']}\n'
+  # an SD card test, running or finished but not yet --clear'ed
+  printf '],"test":%s}\n' "$([ -f "$RUN/bench-job.pid" ] && echo true || echo false)"
 }
 
 cmd_diag() {
@@ -1564,8 +1572,8 @@ EOF
   tail -n 40 "$LOG" 2>/dev/null
 }
 
-# save <log|diag>: write the log (with the rotated .old part first) or the diag output to
-# Download/sd-redirect_<log|diagnostics>_<timestamp>.log on internal storage and print the path.
+# save <log|diag|bench <id>>: write the log (with the rotated .old part first), the diag output or the report of an SD
+# card test to Download/sd-redirect_<log|diagnostics|sd-test>_<timestamp>.log on internal storage and print the path.
 # Written through the FUSE view first, so MediaProvider indexes it (Downloads app, file managers); if that fails,
 # into the lower folder with the owner/label FUSE expects, followed by a media scan request.
 cmd_save() {
@@ -1573,7 +1581,10 @@ cmd_save() {
   case $1 in
     log) what=log; { cat "$LOG.old" "$LOG"; } > "$tmp" 2>/dev/null ;;
     diag) what=diagnostics; cmd_diag > "$tmp" 2>&1 ;;
-    *) echo "usage: sd-redirect save <log|diag>"; return 1 ;;
+    bench)
+      case $2 in ''|*[!0-9-]*) echo "invalid test id: $2"; return 1 ;; esac
+      what=sd-test; cat "$DATA_DIR/bench/$2.txt" > "$tmp" || { rm -f "$tmp"; return 1; } ;;
+    *) echo "usage: sd-redirect save <log|diag|bench <id>>"; return 1 ;;
   esac
   name=sd-redirect_${what}_$(date +%Y%m%d-%H%M%S).log
   f=/mnt/user/$U/emulated/$U/Download/$name
@@ -1639,7 +1650,11 @@ usage: sd-redirect <command>
   reset                      undo all redirects, delete config/log/state (fresh install); app data stays
   json                       status as JSON (used by the WebUI)
   diag                       dump info for debugging
-  save <log|diag>            save the log / diag output to Download/sd-redirect_<log|diagnostics>_<time>.log
+  save <log|diag|bench <id>> save the log / diag output / a test report to Download/sd-redirect_<what>_<time>.log
+  bench start [--write]      test the SD card for slowdowns by reading about 20 GB of its oldest large files
+                             --write    also write, read back and delete 10 GB of temporary data
+  bench progress | cancel | history | show <id>
+                             follow or stop the test, list earlier results
   test-toast <start|missing|migrating> [pkg]
                              show the start / SD-missing / migration toast now (for debugging)
   log                        show the log
@@ -1667,7 +1682,9 @@ case $1 in
   set-mode) cmd_set_mode "$2" ;;
   json) cmd_json ;;
   diag) cmd_diag ;;
-  save) cmd_save "$2" ;;
+  save) cmd_save "$2" "$3" ;;
+  bench) . "${SELF%/*}/sd-bench.sh"; cmd_bench "$2" "$3" ;;
+  bench-job) . "${SELF%/*}/sd-bench.sh"; bench_job "$2" "$3"; rc=$?; echo "$rc" > "$RUN/bench.rc" ;;
   test-toast) cmd_test_toast "$2" "$3" ;;
   log) cat "$LOG" ;;
   *) usage ;;

@@ -88,7 +88,34 @@
     padding: calc(env(safe-area-inset-top) + 12px) 16px calc(env(safe-area-inset-bottom) + 24px); }
   .page[hidden] { display: none; }
   body.locked { overflow: hidden; }
-  .card p { margin: 0; }</style>
+  .card p { margin: 0; }
+
+  .tabs { display: flex; gap: 4px; margin-top: 14px; padding: 4px; border-radius: 999px; background: var(--surface-2); }
+  .tabs button { flex: 1; background: none; color: var(--muted); }
+  .tabs button.on { background: var(--surface); color: var(--text); font-weight: 600; }
+  .dot { display: inline-block; width: 8px; height: 8px; margin-left: 4px; border-radius: 50%; background: var(--primary); }
+  .dot[hidden] { display: none; }
+  .steps { width: 100%; border-collapse: collapse; font-size: 14px; font-variant-numeric: tabular-nums; }
+  .steps th { font-weight: 400; font-size: 12px; color: var(--muted); }
+  .steps th, .steps td { text-align: right; padding: 5px 0 5px 10px; }
+  .steps th { vertical-align: bottom; }
+  .steps th:last-child { width: 84px; }
+  .steps td.slow { color: var(--bad); }
+  .steps th:first-child, .steps td:first-child { text-align: left; padding-left: 0; }
+  .steps tr + tr { border-top: 1px solid var(--border); }
+  /* speed graph */
+  .graph { touch-action: pan-y; }
+  .graph svg { display: block; width: 100%; height: 150px; fill: none; }
+  .graph text { fill: var(--muted); font-size: 11px; }
+  .graph .grid { stroke: var(--border); }
+  .graph .lim { stroke: var(--bad); stroke-dasharray: 4 4; opacity: .7; }
+  .graph .area { fill: var(--primary); opacity: .12; }
+  .graph .line { stroke: var(--primary); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+  .graph .line.slow { stroke: var(--bad); }
+  .graph .cross { stroke: var(--muted); }
+  .graph .read { min-height: 18px; }
+  .notes p + p, #test-setup p + p, #test-live .t { margin-top: 8px; }
+</style>
 </head>
 <body>
 
@@ -105,6 +132,12 @@
   </button>
 </div>
 
+<div class="tabs" role="tablist">
+  <button role="tab" data-tab="apps" class="on" aria-selected="true">Apps</button>
+  <button role="tab" data-tab="tools" aria-selected="false">Tools<span class="dot" id="tools-dot" title="SD card test running" hidden></span></button>
+</div>
+
+<main id="tab-apps">
 <h2>Service</h2>
 <div class="card stack">
   <div class="row">
@@ -130,6 +163,29 @@
   <label class="check"><input type="checkbox" id="show-system"> Show system apps</label>
 </div>
 <div class="list" id="apps"><div class="empty">Loading apps…</div></div>
+</main>
+
+<main id="tab-tools" hidden>
+<h2>SD card test</h2>
+<div class="card stack" id="test-setup">
+  <p>Checks whether your SD card slows down during long reads. Some faulty cards start fast and then drop to a few MB/s.</p>
+  <p class="sub">Reads about 20 GB of the files that have been on the card the longest. Your files are not changed.
+    Close other apps first, as they could affect the result.</p>
+  <label class="check"><input type="checkbox" id="test-write"> Also test writing (10 GB of temporary data)</label>
+  <div class="btns"><button class="primary" id="btn-test">Start test</button></div>
+</div>
+<div class="card stack" id="test-run" hidden>
+  <div class="prog stack">
+    <div class="bar ind"><i></i></div>
+    <div class="row"><div class="sub grow prog-text">Starting…</div>
+      <button class="danger" id="btn-test-cancel">Cancel</button></div>
+  </div>
+  <div id="test-live"></div>
+  <p class="sub">You can close this page, the test keeps running.</p>
+</div>
+<div id="test-result"></div>
+<div id="test-history"></div>
+</main>
 
 <div class="page" id="settings" hidden>
   <div class="row">
@@ -163,6 +219,7 @@
   <div class="card stack">
     <p class="sub">Clears module data for a fresh start.</p>
     <p class="sub"><b>App data from SD card is not deleted</b>, you may need to redirect apps once again with <b>"Redirect only"</b>.</p>
+    <p class="sub">SD card test results are deleted.</p>
     <div class="btns"><button class="danger" id="btn-reset">Clear module data</button></div>
   </div>
 </div>
@@ -215,7 +272,7 @@ async function loadPackages() {
 }
 
 // ---------------------------------------------------------------- state
-let status = { mode: 'ns', daemon: false, sd: [], apps: [], jobs: [], sdData: [] };
+let status = { mode: 'ns', daemon: false, sd: [], apps: [], jobs: [], sdData: [], test: false };
 let packages = [];
 const jobs = new Map();  // pkg -> last progress { st, rc, phase, done, total }, while a migration is followed
 const labelOf = pkg => packages.find(a => a.pkg === pkg)?.label || pkg;
@@ -250,6 +307,7 @@ async function refreshStatus() {
   }
   render();
   if (jobs.size) pollJobs();
+  if (status.test) pollTest();
 }
 
 // ---------------------------------------------------------------- dialogs
@@ -542,7 +600,7 @@ function showProgress(pkg) {
   btn.hidden = j.cancelling || ['commit', 'delete', 'cleanup'].includes(j.phase);
 }
 
-// eta: "12.3 MB/s · ~4 min left" from the sampled copy speed (copy only; verifying comes on top)
+// eta: "12.3 MB/s · ~4 min left" from the sampled speed of the running step (copying, or an SD card test)
 function eta(j) {
   const s = j.samples || [], a = s[0], b = s[s.length - 1];
   const secs = a && b ? (b.t - a.t) / 1000 : 0;
@@ -644,10 +702,249 @@ async function removeApp(pkg) {
   await refreshStatus();
 }
 
+// ---------------------------------------------------------------- SD card test (Tools tab)
+const TEST_STEPS = { find: 'Looking for files…', old: 'Reading existing files', write: 'Writing temporary file',
+  new: 'Reading temporary file', recheck: 'Reading the first file again' };
+const STEP_NAMES = { old: 'Read, existing files', write: 'Write, temporary file', new: 'Read, temporary file',
+  recheck: 'Read, first file again' };
+const STEP_ROWS = { old: 'Read existing', write: 'Write', new: 'Read back', recheck: 'Read again' };
+const VERDICTS = {
+  ok: ['ok', 'No slowdown seen', "The speed stayed up during this test. That doesn't prove the card is healthy, because the fault can come and go. Test again in a week, or when apps load slowly."],
+  slow: ['bad', 'Slowdown detected', ''],
+  vlow: ['bad', 'Very slow card', ''],
+  low: ['warn', 'Slow card', ''],
+  busy: ['warn', 'Inconclusive', 'Other apps used the card during the test. Close them and test again.'],
+  short: ['warn', 'Inconclusive', 'The test was too short to judge the card.'],
+  bad: ['bad', 'Card errors', 'The card returned errors. Back up your files soon.'],
+};
+let test = null;      // the running test: { phase, done, total, samples, cancelling }
+let testHistory = [];  // summaries, newest first
+let shown = null;     // the result on screen: { sum, samples }
+let testPolling = false;
+const ID_RE = /^[0-9]+-[0-9]+$/;
+const mbs = v => v >= 9.95 ? String(Math.round(v)) : v.toFixed(1);
+const fmtMB = mb => mb < 1000 ? `${Math.round(mb)} MB` : `${(mb / 1000).toFixed(1)} GB`;
+const fmtSecs = s => s < 60 ? `${Math.round(s)} s` : `${Math.floor(s / 60)} min ${Math.round(s % 60)} s`;
+const fmtDate = t => new Date(t * 1000).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+
+// speedGraph: speed over time; the steps follow each other, slow stretches are red and lie below the dashed limit
+function speedGraph(box, samples, limit) {
+  box.classList.add('graph');
+  if (samples.length < 2) { box.innerHTML = ''; return; }
+  const W = Math.max(box.clientWidth, 240), H = 150, L = 30, R = 4, T = 18, B = 18;
+  let base = 0, prev = null;
+  const pts = samples.map(([p, t, v]) => {
+    if (prev && p !== prev.p) base = prev.x;
+    return prev = { p, t, v, x: base + t };
+  });
+  const maxX = prev.x, top = Math.max(limit * 1.2, ...pts.map(p => p.v));
+  const tick = [5, 10, 20, 25, 50, 100, 200, 500].find(s => top / s <= 4) || 1000;
+  const maxY = Math.ceil(top / tick) * tick;
+  const X = x => (L + x / maxX * (W - L - R)).toFixed(1), Y = v => (H - B - v / maxY * (H - T - B)).toFixed(1);
+  let svg = '';
+  for (let v = 0; v <= maxY; v += tick) {
+    svg += `<line class="grid" x1="${L}" x2="${W - R}" y1="${Y(v)}" y2="${Y(v)}"/><text x="${L - 6}" y="${+Y(v) + 4}" text-anchor="end">${v}</text>`;
+  }
+  for (let i = 0; i < pts.length;) {
+    let e = i;
+    while (e + 1 < pts.length && pts[e + 1].p === pts[i].p) e++;
+    const seg = pts.slice(i, e + 1), path = seg.map((p, n) => `${n ? 'L' : 'M'}${X(p.x)} ${Y(p.v)}`).join('');
+    svg += `<path class="area" d="${path}L${X(seg[seg.length - 1].x)} ${Y(0)}L${X(seg[0].x)} ${Y(0)}Z"/><path class="line" d="${path}"/>`;
+    let slow = '';
+    seg.forEach((p, n) => {
+      if (p.v >= limit || p.p === 'write') return;  // the limit is for reads
+      if (n && seg[n - 1].v < limit) slow += `L${X(p.x)} ${Y(p.v)}`;
+      else slow += `M${X(p.x)} ${Y(p.v)}h.1`;
+    });
+    if (slow) svg += `<path class="line slow" d="${slow}"/>`;
+    if (i) svg += `<line class="grid" x1="${X(seg[0].x)}" x2="${X(seg[0].x)}" y1="${T}" y2="${H - B}"/>`;
+    const room = (seg[seg.length - 1].x - seg[0].x) / maxX * W;
+    const label = { old: 'Existing files', write: 'Write', new: 'Read back', recheck: 'Again' }[seg[0].p];
+    if (room > label.length * 6) svg += `<text x="${+X(seg[0].x) + (i ? 4 : 0)}" y="11">${label}</text>`;
+    i = e + 1;
+  }
+  svg += `<line class="lim" x1="${L}" x2="${W - R}" y1="${Y(limit)}" y2="${Y(limit)}"/>`
+    + `<text x="${L}" y="${H - 3}">0</text><text x="${W - R}" y="${H - 3}" text-anchor="end">${fmtSecs(maxX)}</text>`
+    + '<line class="cross" y1="' + T + '" y2="' + (H - B) + '" visibility="hidden"/>';
+  const hint = `MB/s · dashed line: reads below ${mbs(limit)} are slow`;
+  box.innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Speed over time in MB/s">${svg}</svg><div class="sub read">${hint}</div>`;
+  const cross = box.querySelector('.cross'), read = box.querySelector('.read');
+  box.onpointermove = box.onpointerdown = e => {
+    const r = box.getBoundingClientRect(), x = (e.clientX - r.left - L) / (r.width - L - R) * maxX;
+    const p = pts.reduce((a, b) => Math.abs(b.x - x) < Math.abs(a.x - x) ? b : a);
+    cross.setAttribute('x1', X(p.x)); cross.setAttribute('x2', X(p.x)); cross.setAttribute('visibility', 'visible');
+    read.textContent = `${STEP_NAMES[p.p]} · after ${fmtSecs(p.t)}: ${mbs(p.v)} MB/s${p.v < limit && p.p !== 'write' ? ' (slow)' : ''}`;
+  };
+  box.onpointerleave = () => { cross.setAttribute('visibility', 'hidden'); read.textContent = hint; };
+}
+
+function stepTable(sum, samples) {
+  const row = s => {
+    // results saved by older versions have no max
+    const max = s.max ?? samples.reduce((m, [p, , v]) => p === s.p ? Math.max(m, v) : m, s.avg);
+    const slow = s.p === 'write' ? '–' : s.slowSecs ? `${fmtSecs(s.slowSecs)}<div>${Math.max(1, Math.round(s.slowSecs * 100 / (s.secs || 1)))}%</div>` : '0 s';
+    return `<tr><td>${STEP_ROWS[s.p]}<div class="sub">${fmtMB(s.mb)}</div></td><td>${mbs(max)}</td><td>${mbs(s.avg)}</td><td>${mbs(s.min)}</td>
+      <td${s.p !== 'write' && s.slowSecs ? ' class="slow"' : ''}>${slow}</td></tr>`;
+  };
+  return `<table class="steps"><tr><th>MB/s</th><th>Highest</th><th>Average</th><th>Lowest</th><th>Time below ${mbs(sum.limit)} MB/s</th></tr>${
+    sum.steps.map(row).join('')}</table>`;
+}
+
+function renderTest() {
+  $('test-setup').hidden = !!test;
+  $('test-run').hidden = !test;
+  $('tools-dot').hidden = !test;
+  if (test) return showTestProgress();
+  const box = $('test-result');
+  if (!shown) box.innerHTML = '';
+  else {
+    const { sum, samples } = shown, [cls, title, text] = VERDICTS[sum.verdict] || VERDICTS.short;
+    const s = sum.steps.find(x => x.slow && x.p !== 'write'), rc = sum.recheck;
+    const notes = [
+      sum.verdict === 'slow' && s ? `Below ${mbs(sum.limit)} MB/s for ${fmtSecs(s.slowSecs)}, first after ${fmtMB(s.atMB)}.`
+        : sum.verdict === 'vlow' ? `The card never read faster than about ${mbs(sum.fast)} MB/s. A working card should be much faster, so it is probably faulty or has a bad connection. Back up your files, reinsert the card and test again.`
+        : sum.verdict === 'low' ? `The speed didn't drop, but it was low during the whole test: about ${mbs(sum.fast)} MB/s${sum.bus ? `, while the slot allows up to ${sum.bus}` : ''}. That can be normal for a basic or older card. If yours is rated much faster or used to be, it may be faulty.` : text,
+      sum.verdict === 'slow' && rc ? rc[1] < sum.limit
+        ? `The first file started at ${mbs(rc[0])} MB/s and read at ${mbs(rc[1])} MB/s when read again.${rc[0] >= sum.limit ? " So the slowdown isn't tied to one spot on the card." : ''}`
+        : `The first file read at ${mbs(rc[1])} MB/s when read again, so the slowdown passed or affects only some files.` : '',
+      sum.nowrite ? 'The write test was skipped: it needs 11 GB of free space.' : '',
+      sum.kerr ? `The kernel logged ${sum.kerr} message(s) about card errors, see the report.` : '',
+      sum.since ? `Oldest file read: on the card since ${esc(sum.since)}.` : '',
+    ].filter(Boolean);
+    box.innerHTML = `<h2>${esc(fmtDate(sum.date))}</h2>
+      <div class="card stack">
+        <div class="row"><div class="grow name">${esc(sum.card || 'SD card')}${sum.gb ? ` · ${sum.gb} GB` : ''} · ${esc(sum.fs)}</div>
+          <span class="chip ${cls}">${title}</span></div>
+        <div class="g"></div>
+        <div>${stepTable(sum, samples)}</div>
+        <div class="notes">${notes.map(n => `<p class="sub">${n}</p>`).join('')}</div>
+        <div class="btns"><button id="btn-test-save">Save report to Download</button></div>
+      </div>`;
+    speedGraph(box.querySelector('.g'), samples, sum.limit);
+  }
+  $('test-history').innerHTML = testHistory.length < 2 ? '' : `<h2>All tests</h2><div class="list">${testHistory.map(h => {
+    const s = h.steps.find(x => x.p === 'old') || h.steps.find(x => x.p === 'new') || { avg: 0, min: 0 };
+    const [cls, title] = VERDICTS[h.verdict] || VERDICTS.short;
+    return `<div class="item row${shown?.sum.id === h.id ? ' sel' : ''}" data-id="${esc(h.id)}">
+      <div class="grow"><div>${esc(fmtDate(h.date))}</div>
+        <div class="sub">Read ${mbs(s.avg)} MB/s, lowest ${mbs(s.min)}</div></div>
+      <span class="chip ${cls}">${title}</span></div>`;
+  }).join('')}</div>`;
+}
+
+function showTestProgress() {
+  const box = $('test-run'), bar = box.querySelector('.bar'), known = test.total > 0;
+  const pct = known ? Math.min(99, Math.floor(test.done * 100 / test.total)) : 0;
+  bar.classList.toggle('ind', !known);
+  bar.firstElementChild.style.width = known ? `${pct}%` : '';
+  const name = TEST_STEPS[test.phase] || test.phase;
+  box.querySelector('.prog-text').textContent = test.cancelling ? 'Cancelling…'
+    : known ? `${name} · ${pct}% · ${eta(test)}` : name;
+  $('btn-test-cancel').hidden = !!test.cancelling;
+}
+
+async function loadTests(id) {
+  const r = await exec(`${CLI} bench history`);
+  testHistory = r.stdout.split('\n').flatMap(l => { try { return [JSON.parse(l)]; } catch { return []; } })
+    .filter(h => ID_RE.test(h.id)).reverse();
+  id = id || shown?.sum.id;
+  await showTest(testHistory.some(h => h.id === id) ? id : testHistory[0]?.id);
+}
+
+async function showTest(id) {
+  shown = null;
+  if (id && ID_RE.test(id)) {
+    const [sum, samples] = (await exec(`${CLI} bench show ${id}`)).stdout.split('\n');
+    try { shown = { sum: JSON.parse(sum), samples: JSON.parse(samples) }; } catch (e) { console.error(e); }
+  }
+  renderTest();
+}
+
+async function startTest() {
+  if (jobs.size) return toast('Wait until the app is moved');
+  if (test) return;
+  const r = await busy('Starting…', () => cli(`bench start${$('test-write').checked ? ' --write' : ''}`));
+  if (!r.ok) return showOutput("The test can't start", r.out);
+  pollTest();
+}
+
+async function pollTest() {
+  if (testPolling) return;
+  testPolling = true;
+  test = { phase: 'find', done: 0, total: 0, samples: [] };
+  $('test-live').innerHTML = '';
+  shown = null; $('test-result').innerHTML = ''; $('test-history').innerHTML = '';
+  renderTest();
+  let end = null;
+  try {
+    while (!end) {
+      const [head, ...rest] = ((await exec(`${CLI} bench progress`)).stdout || '').split('\n');
+      const [st, rc, phase, done, total, id] = head.trim().split(/\s+/);
+      if (st !== 'running') { end = { st, rc, id, out: rest.join('\n') }; break; }
+      const now = Date.now();
+      if (phase !== test.phase) test.samples = [];
+      Object.assign(test, { phase, done: +done, total: +total });
+      test.samples = test.samples.filter(s => now - s.t <= 20000);
+      test.samples.push({ t: now, done: +done });
+      showTestProgress();
+      try {
+        const sum = JSON.parse(rest[0]), samples = JSON.parse(rest[1]);
+        if (samples.length > 1) {
+          let live = $('test-live').querySelector('.g');
+          if (!live) { $('test-live').innerHTML = '<div class="g"></div><div class="t"></div>'; live = $('test-live').querySelector('.g'); }
+          speedGraph(live, samples, sum.limit);
+          $('test-live').querySelector('.t').innerHTML = stepTable(sum, samples);
+        }
+      } catch {}  // no samples yet
+      await sleep(2000);
+    }
+  } finally { testPolling = false; test = null; status.test = false; }
+  if (end.st !== 'none') await cli('bench progress --clear');
+  await loadTests(end.rc === '0' ? end.id : null);
+  if (end.st === 'died') showOutput('The test stopped unexpectedly', end.out);
+  else if (end.st === 'done' && end.rc === '4') toast('Test cancelled');
+  else if (end.st === 'done' && end.rc !== '0') showOutput('The test failed', end.out);
+}
+
+async function cancelTest() {
+  if (!test) return;
+  const r = await cli('bench cancel');
+  if (!r.ok) return showOutput('Cancel failed', r.out);
+  if (test) { test.cancelling = true; showTestProgress(); }
+}
+
+function showTab(name) {
+  for (const b of document.querySelectorAll('.tabs button')) {
+    b.classList.toggle('on', b.dataset.tab === name);
+    b.setAttribute('aria-selected', b.dataset.tab === name);
+  }
+  $('tab-apps').hidden = name !== 'apps';
+  $('tab-tools').hidden = name !== 'tools';
+  window.scrollTo(0, 0);
+  if (name === 'tools') renderTest();  // the graph needs the visible width
+}
+document.querySelector('.tabs').addEventListener('click', e => {
+  const b = e.target.closest('button');
+  if (b) showTab(b.dataset.tab);
+});
+$('btn-test').onclick = startTest;
+$('btn-test-cancel').onclick = cancelTest;
+$('test-history').addEventListener('click', async e => {
+  const item = e.target.closest('.item');
+  if (item) { await showTest(item.dataset.id); window.scrollTo(0, 0); }
+});
+$('test-result').addEventListener('click', async e => {
+  if (e.target.id !== 'btn-test-save') return;
+  const r = await busy('Saving…', () => cli(`save bench ${shown.sum.id}`));
+  r.ok ? toast(r.out.trim()) : showOutput('Saving failed', r.out);
+});
+window.addEventListener('resize', () => { if (!$('tab-tools').hidden && !test) renderTest(); });
+
 $('apps').addEventListener('click', e => {
   const item = e.target.closest('.item');
   if (!item) return;
   e.preventDefault();
+  if (test) return toast('SD card test in progress');
   const pkg = item.dataset.pkg;
   if (jobs.has(pkg)) return toast('Migration in progress');
   status.apps.some(a => a.pkg === pkg) ? removeApp(pkg) : addApp(pkg);
@@ -655,6 +952,7 @@ $('apps').addEventListener('click', e => {
 $('configured').addEventListener('click', e => {
   const btn = e.target.closest('button[data-act]');
   if (!btn) return;
+  if (test) return toast('SD card test in progress');
   const pkg = btn.closest('[data-pkg]').dataset.pkg;
   const act = { migrate, obb: migrateObb, remove: removeApp, cancel: cancelMigration }[btn.dataset.act];
   act?.(pkg);
@@ -690,13 +988,14 @@ $('btn-diag').onclick = async () =>
   showSavable('Diagnostics', (await busy('Collecting…', () => cli('diag'))).out, 'diag');
 $('btn-reset').onclick = async () => {
   if (jobs.size) return toast('Cancel the running migration first');
+  if (test) return toast('Cancel the SD card test first');
   const ok = await dialog('Clear module data?',
     `<p>Like clearing an Android app's data: the module goes back to a fresh install.</p>
      <ul>
        <li><b>Every redirect is undone.</b> Redirected apps are force-stopped.</li>
        <li><b>Moved apps lose their data until redirected again.</b> They start with whatever is on internal
          storage, which is usually nothing, and may download their data again.</li>
-       <li>The app list, pinned SD cards, mode (back to Per-app) and log are deleted.</li>
+       <li>The app list, pinned SD cards, mode (back to Per-app), SD card test results and log are deleted.</li>
      </ul>
      <p class="sub">No app data is deleted: data on the SD card stays there and keeps its SD icon. To use it again,
      add the app with "Redirect only".</p>`,
@@ -705,6 +1004,7 @@ $('btn-reset').onclick = async () => {
   const r = await busy('Resetting…', () => cli('reset'));
   await showOutput(r.ok ? 'Module data cleared' : 'Reset failed', r.out);
   await refreshStatus();
+  await loadTests();
 };
 $('btn-refresh').onclick =() => busy('Refreshing…', refreshStatus);
 // settings page (cogwheel): a history entry, so Android's back gesture closes it instead of leaving the WebUI
@@ -725,8 +1025,57 @@ $('search').addEventListener('input', renderApps);
 $('show-system').addEventListener('change', renderApps);
 
 // ---------------------------------------------------------------- browser preview (no ksu bridge)
-let mockJob = null, mockObbDone = false;
+let mockJob = null, mockObbDone = false, mockTest = null;
+// mockResult: a test ~40x faster than real; #slow in the URL makes the card drop to a few MB/s
+function mockResult(id, date, secs, slow, write) {
+  const plan = [['old', 240], ...(write ? [['write', 320], ['new', 130]] : []), ...(slow ? [['recheck', 20]] : [])];
+  const samples = [], steps = [];
+  let left = secs, phase = 'old', done = 0, total = 0;
+  for (const [p, len] of plan) {
+    if (left <= 0) break;
+    const vals = [];
+    for (let t = 2; t <= Math.min(len, left); t += 2) {
+      const noise = Math.sin(t * 1.7) * 3 + Math.sin(t * 0.6) * 2;
+      vals.push(p === 'write' ? 30 + noise : slow && ((p === 'old' && t > 60 && t < 200) || p === 'recheck') ? 7 + noise / 5 : 84 + noise);
+      samples.push([p, t, +vals[vals.length - 1].toFixed(1)]);
+    }
+    const mb = vals.reduce((a, v) => a + v * 2, 0), low = p !== 'write' ? vals.filter(v => v < 15).length : 0;
+    steps.push({ p, mb, secs: vals.length * 2, avg: mb / (vals.length * 2 || 1), min: Math.min(...vals, 999), max: Math.max(...vals, 0), slow: low > 2, slowSecs: low * 2, atMB: 5040 });
+    phase = p; done = mb * 1000; total = len * (p === 'write' ? 30 : 84) * 1000;
+    left -= len;
+  }
+  const sum = { id, date, card: 'SD1TB', gb: 1000, fs: 'ext4', mode: 'SDR104', bus: 101, since: '2026-12-30', fast: 87, limit: 15,
+    verdict: slow ? 'slow' : 'ok', foreignMB: 0, errors: 0, kerr: 0, nowrite: false,
+    ...(slow ? { recheck: [84.2, 7.1] } : {}), steps };
+  return { head: `${phase} ${Math.round(done)} ${total}`, sum, samples, over: left > 0 };
+}
+const mockResults = [mockResult('20261219-201500', 1797707700, 1e4, false, true), mockResult('20261226-193000', 1798309800, 1e4, false, false)];
+function mockBench(cmd) {
+  const out = stdout => ({ errno: 0, stderr: '', stdout });
+  if (cmd.includes(' history')) return out(mockResults.map(r => JSON.stringify(r.sum)).join('\n'));
+  if (cmd.includes(' show ')) {
+    const r = mockResults.find(x => cmd.endsWith(x.sum.id));
+    return out(`${JSON.stringify(r.sum)}\n${JSON.stringify(r.samples)}`);
+  }
+  if (cmd.includes(' start')) mockTest = { t0: Date.now(), write: cmd.includes('--write'), slow: location.hash === '#slow' };
+  if (cmd.includes(' cancel')) mockTest.cancelled = true;
+  if (cmd.includes(' progress')) {
+    const m = mockTest;
+    if (!m) return out('none - find 0 0 -');
+    if (m.cancelled) { mockTest = null; return out('done 4 old 0 0 -\nTest cancelled.'); }
+    const secs = (Date.now() - m.t0) / 1000 * 40 - 60;
+    if (secs < 0) return out('running - find 0 0 -');
+    const now = Date.now(), r = mockResult(`20261231-${String(now % 1e6).padStart(6, '0')}`, now / 1000, secs, m.slow, m.write);
+    if (!r.over) return out(`running - ${r.head} -\n${JSON.stringify(r.sum)}\n${JSON.stringify(r.samples)}`);
+    if (!m.id) { m.id = r.sum.id; mockResults.push(r); }
+    if (cmd.includes('--clear')) mockTest = null;
+    return out(`done 0 ${r.head} ${m.id}`);
+  }
+  return out('ok');
+}
 function mockExec(cmd) {
+  if (cmd.includes(' bench ')) return mockBench(cmd.replace(' 2>&1', ''));
+  if (cmd.includes(' save bench ')) return { errno: 0, stderr: '', stdout: 'Saved to Download/sd-redirect_sd-test_20261231-120000.log' };
   const save = cmd.match(/ save (log|diag)$/);
   if (save) return { errno: 0, stderr: '', stdout:
     `Saved to Download/sd-redirect_${save[1] === 'log' ? 'log' : 'diagnostics'}_20261025-171500.log` };
@@ -784,6 +1133,7 @@ function mockExec(cmd) {
 (async () => {
   try { packages = await loadPackages(); } catch (e) { console.error(e); }
   await refreshStatus();
+  if (!test) await loadTests();
 })();
 </script>
 </body>

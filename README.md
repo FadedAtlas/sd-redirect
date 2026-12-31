@@ -74,6 +74,31 @@ In Per-app mode, when the Play Store downloads or updates a game's OBB files, th
 where the game can't see them. The module notices, sends a notification, and shows a **Move new OBB to SD**
 button on the app's card. It moves just the new files and deletes the old versions they replace.
 
+## SD card test
+
+Some faulty cards read fast at first and then drop to a few MB/s, so a quick benchmark misses the problem. The
+**Tools** tab of the WebUI has a test for that:
+
+- It reads about 20 GB of the large files that have been on your card the longest and shows the speed over time.
+  Your files are not changed. It takes about 5 minutes on a fast card, up to 10 on a slow one.
+- **Also test writing** writes 10 GB of temporary data, reads it back and deletes it. It needs 11 GB of free
+  space. Writing stops after 30 minutes if the card is too slow to finish.
+- Results are kept, so you can compare them over the weeks. **Save report to Download** writes a text file without
+  your file names, for example for a warranty claim.
+
+Good to know:
+
+- A test without a slowdown doesn't prove that the card is healthy, because the fault can come and go. Test again
+  after a week, or when apps load slowly.
+- Reads below 15 MB/s count as slow. **Time below 15 MB/s** in the results adds up all of them, even short ones.
+- **Slowdown detected** means that the card can read faster, but stayed below 15 MB/s for about 6 seconds or longer.
+- **Very slow card** means that it never reached even 15 MB/s. It's probably faulty or has a bad connection.
+- **Slow card** means that the speed didn't drop, but stayed below a quarter of what the slot allows. That can be normal
+  for a basic or older card, or a sign of a fault if yours is rated much faster.
+- The limit is experimental: it is based on one faulty card.
+- exFAT and FAT32 don't reliably store when a file was put on the card, so there the test picks the biggest files.
+- Apps can't be moved while the test runs, and the other way round.
+
 ## Command line
 
 You can do everything from a root shell too. The command isn't on `PATH`, so set up an alias first:
@@ -92,6 +117,8 @@ sd-redirect set-mode global                        # switch between ns and globa
 sd-redirect reset                                  # undo everything and start fresh (app data stays)
 sd-redirect log                                    # show the log
 sd-redirect diag                                   # info for bug reports
+sd-redirect bench start --write                    # test the SD card (without --write: only read)
+sd-redirect bench progress                         # follow the test (cancel, history, show <id>)
 ```
 
 Add `--replace` to `migrate` or `migrate-back` to overwrite a folder that isn't empty, and `--bg` to run it in
@@ -139,7 +166,8 @@ sd-redirect/
 │       └── build.yml            # builds the zip, publishes releases on v* tags
 ├── module/                      # zipped together with LICENSE and README.md
 │   ├── bin/
-│   │   └── sd-redirect          # the CLI that does all the work
+│   │   ├── sd-redirect          # the CLI that does all the work
+│   │   └── sd-bench.sh          # SD card test, used by the CLI
 │   ├── webroot/
 │   │   └── index.html           # WebUI
 │   ├── action.sh                # module action button (prints status)
