@@ -5,7 +5,7 @@
 # the main step reads the files that have been on the card the longest, for several GB, and judges the speed over
 # time instead of the average:
 #   old      read existing large files (never changes them)
-#   write    optional: write 10 GB of random data to temporary files
+#   write    optional: write 10 GB of random data to temporary files (sd-redirect-test.tmp.<n> in the card's root)
 #   new      optional: read those files back
 #   recheck  only after a slowdown: read the start of the first file again
 #
@@ -180,14 +180,14 @@ bench_write_read() {
     bench_dd if="$f" of=/dev/null bs=1048576 || break
   done
   bench_end new
-  rm -f "$TMPF".*
+  bench_rm_tmp "$MNT"
   bench_stopped && return 4
   return 0
 }
 
 bench_job() {  # bench-job <uuid> [--write]: worker of `bench start`
   local maj mb age path total n=0 id p first=
-  UUID=$1; MNT=/mnt/media_rw/$UUID; TMPF=$MNT/.sd-redirect-test.tmp; ERRORS=0
+  UUID=$1; MNT=/mnt/media_rw/$UUID; TMPF=$MNT/$BENCH_TMP; ERRORS=0
   echo $$ > "$RUN/bench-job.pid"
   trap bench_cleanup EXIT
   trap 'echo "The test was stopped by a signal."; echo 130 > "$BR.rc"; exit 130' INT TERM
@@ -200,7 +200,7 @@ bench_job() {  # bench-job <uuid> [--write]: worker of `bench start`
   bench_facts
   read -r UP _ < /proc/uptime
   meta "date $(date +%s)"; meta "boot $UP"
-  rm -f "$TMPF".*
+  bench_rm_tmp "$MNT"
 
   bench_pick > "$BR.files"
   bench_stopped && return 4
@@ -259,7 +259,7 @@ bench_job() {  # bench-job <uuid> [--write]: worker of `bench start`
 bench_cleanup() {
   [ -n "$SAMPLER" ] && kill -9 "$SAMPLER" 2>/dev/null
   kill_desc $$ -
-  rm -f "$TMPF".*
+  bench_rm_tmp "$MNT"
   echo sd-redirect-bench 2>/dev/null > /sys/power/wake_unlock
 }
 
@@ -393,7 +393,7 @@ bench_start() {
     return 1
   }
   if [ -n "$write" ]; then
-    rm -f "/mnt/media_rw/$uuid/.sd-redirect-test.tmp".*  # left by a test that was killed
+    bench_rm_tmp "/mnt/media_rw/$uuid"  # left by a test that was killed
     bench_room "/mnt/media_rw/$uuid" $((B_WRITE_MB + B_SPARE_MB)) || {
       echo "The write test needs 11 GB of free space on the SD card, but only $(awk -v m="${FREE_MB:-0}" 'BEGIN { printf "%.1f", m * 1.048576 / 1000 }') GB is free. Free up space or turn off the write test."
       return 1

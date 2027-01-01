@@ -4,6 +4,7 @@
 
 Move an Android app's `Android/data` and `Android/obb` folders to your SD card, without the app even noticing.
 
+[![Release](https://img.shields.io/github/v/release/FadedAtlas/sd-redirect?style=for-the-badge)](https://github.com/FadedAtlas/sd-redirect/releases/latest)
 [![Build](https://img.shields.io/github/actions/workflow/status/FadedAtlas/sd-redirect/build.yml?style=for-the-badge)](https://github.com/FadedAtlas/sd-redirect/actions)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=for-the-badge)](LICENSE)
 [![Android](https://img.shields.io/badge/Android-11%2B-3DDC84?style=for-the-badge&logo=android&logoColor=white)](#install)
@@ -11,14 +12,25 @@ Move an Android app's `Android/data` and `Android/obb` folders to your SD card, 
 
 </div>
 
+<p align="center"><img src="docs/screenshots/apps.png" alt="SD Redirect WebUI, Apps tab" width="720"></p>
+
 ## What is this?
 
 An APatch / KernelSU module for Android 11+ that moves an app's `Android/data` and `Android/obb` folders to your
 SD card. The app keeps working as if its files were still on internal storage. Handy for big games that don't let
 you pick where their data goes.
 
-Works with SD cards set up as portable storage (not adopted): exFAT, FAT32, and Unix-style filesystems if your
+Works with SD cards set up as portable storage (not adopted): exFAT, FAT32, and Unix/Linux filesystems if your
 phone supports them. Of those, ext4 and f2fs are tested best; others, like ext2, ext3, btrfs or ZFS, should work too.
+
+## Features
+
+- Moves app data and OBB files to the SD card and back, and checks every copy before deleting the original
+- Keeps an app closed if its SD card is missing, so it never starts with empty data
+- Notices new OBB files from the Play Store and offers to move them
+- [Tests the SD card](#sd-card-test) for slowdowns that quick benchmarks miss
+- [Fixes file permissions](#fix-permissions) on cards with a Unix/Linux filesystem, such as ext4 or f2fs
+- Works from the WebUI or the [command line](#command-line)
 
 ## Install
 
@@ -26,18 +38,26 @@ phone supports them. Of those, ext4 and f2fs are tested best; others, like ext2,
    [build it yourself](#building).
 2. Install it in your root manager and reboot.
 
+To update, install the new zip over the old version and reboot. Your redirected apps and settings are kept.
+
 ## Using it
 
 Open the WebUI from the module card in APatch or KernelSU.
 
 To move an app, pick it from the list and choose:
 
+<p align="center"><img src="docs/screenshots/redirect-dialog.png" alt="Dialog with Redirect only and Redirect &amp; move data" width="720"></p>
+
 - **Redirect & move data** copies the app's data to the SD card, checks the copy, deletes the internal copy and
   turns on the redirect. If anything goes wrong, the app stays on internal storage.
 - **Redirect only** turns on the redirect without copying. Use this when the data is already on the card, for
   example after reinstalling the module.
 
+<p align="center"><img src="docs/screenshots/moving.png" alt="An app being moved, with progress and a Cancel button" width="720"></p>
+
 A redirected app shows a toast when you launch it: `SD Redirect: <app name> runs from SD card`.
+
+<p align="center"><img src="docs/screenshots/redirected.png" alt="Redirected apps with their state and size on the SD card" width="720"></p>
 
 To undo it, use **Stop redirect**. You can then move the data back to internal storage, or leave it on the card
 so you can redirect the app again later without copying.
@@ -62,13 +82,6 @@ redirect.
 - **Overwriting data on the card.** If the app already has data on the SD card, you are asked before it's
   replaced.
 
-## Modes
-
-| Mode | How it works | Trade-off |
-|------|--------------|-----------|
-| **Per-app** (`ns`, default) | Sets up the redirect each time the app starts. | Touches nothing else on the system, but there's a tiny chance the app reads its folder a few milliseconds too early. |
-| **Global** | Sets it up once at boot for all apps. | No timing issue, but it's still in development and can't be turned on from the WebUI yet. |
-
 ## New OBB files from the Play Store
 
 In Per-app mode, when the Play Store downloads or updates a game's OBB files, they land on internal storage,
@@ -84,10 +97,17 @@ Some faulty cards read fast at first and then drop to a few MB/s, so a quick ben
   Your files are not changed. It takes about 5 minutes on a fast card, up to 10 on a slow one.
 - **Also test writing** writes 10 GB of temporary data, reads it back and deletes it. It needs 11 GB of free
   space. Writing stops after 30 minutes if the card is too slow to finish.
+  The files are named `sd-redirect-test.tmp.1`, `.2` and so on, in the main folder of the card. If a test was cut
+  off and they are still there, you can safely delete them. The module also removes them at the next boot.
 - Results are kept, so you can compare them over the weeks. **Save report to Download** writes a text file without
   your file names, for example for a warranty claim.
 
-Good to know:
+<p align="center"><img src="docs/screenshots/test-result.png" alt="Test result with a speed chart: no slowdown seen" width="720"></p>
+
+<details>
+<summary><b>Understanding the results</b></summary>
+
+<p align="center"><img src="docs/screenshots/test-slow.png" alt="Example of a card that slows down during the test" width="720"></p>
 
 - A test without a slowdown doesn't prove that the card is healthy, because the fault can come and go. Test again
   after a week, or when apps load slowly.
@@ -98,11 +118,13 @@ Good to know:
   for a basic or older card, or a sign of a fault if yours is rated much faster.
 - The limit is experimental: it is based on one faulty card.
 - exFAT and FAT32 don't reliably store when a file was put on the card, so there the test picks the biggest files.
-- Apps can't be moved while the test runs, and the other way round.
+</details>
+
+Apps can't be moved while the test runs, and the other way round.
 
 ## Fix permissions
 
-On exFAT and FAT32, every app can access every file. Cards with a Unix-style filesystem (ext4, f2fs and others) store
+On exFAT and FAT32, every app can access every file. Cards with a Unix/Linux filesystem (ext4, f2fs and others) store
 an owner and permissions for each file, which can lock apps out, for example after copying files with a root file
 manager or from a PC. **Fix permissions** in the **Tools** tab makes such a card behave like exFAT:
 
@@ -115,6 +137,13 @@ manager or from a PC. **Fix permissions** in the **Tools** tab makes such a card
 Any app with access to the card can then read and change all files on it, as on exFAT. Android gives new files limited
 permissions, so finding some again later is normal. Data the module moves to the card gets the right permissions
 by itself.
+
+## Modes
+
+| Mode | How it works | Trade-off |
+|------|--------------|-----------|
+| **Per-app** (`ns`, default) | Sets up the redirect each time the app starts. | Touches nothing else on the system, but there's a tiny chance the app reads its folder a few milliseconds too early. |
+| **Global** | Sets it up once at boot for all apps. | No timing issue, but it's still in development and can't be turned on from the WebUI yet. |
 
 ## Command line
 
@@ -159,7 +188,25 @@ and kept across updates.
 - Only the main Android user is supported.
 
 If something breaks, run `sd-redirect diag` (or use **Save to Download** under Diagnostics in Settings) and
-send me the output.
+open an [issue](https://github.com/FadedAtlas/sd-redirect/issues) with the output. It lists app names and your SD card's
+ID, so check it before posting.
+
+<details>
+<summary><b>More screenshots</b></summary>
+
+<p align="center"><img src="docs/screenshots/app-list.png" alt="App list" width="720"></p>
+
+<p align="center"><img src="docs/screenshots/search.png" alt="Searching for an app" width="720"></p>
+
+<p align="center"><img src="docs/screenshots/tools.png" alt="Tools tab" width="720"></p>
+
+<p align="center"><img src="docs/screenshots/test-running.png" alt="SD card test running" width="720"></p>
+
+<p align="center"><img src="docs/screenshots/settings.png" alt="Settings" width="720"></p>
+
+<p align="center"><img src="docs/screenshots/settings-more.png" alt="Settings, scrolled down" width="720"></p>
+
+</details>
 
 ## Building
 
@@ -176,13 +223,16 @@ Without one, the module falls back to notifications.
 CI builds the zip on every push and pull request. Pushing a `v*` tag that matches `version=` in
 `module/module.prop` publishes a GitHub release with the zip attached.
 
-## Project structure
+<details>
+<summary><b>Project structure</b></summary>
 
 ```
 sd-redirect/
 ├── .github/
 │   └── workflows/
 │       └── build.yml            # builds the zip, publishes releases on v* tags
+├── docs/
+│   └── screenshots/             # images for this README
 ├── module/                      # zipped together with LICENSE and README.md
 │   ├── bin/
 │   │   ├── sd-redirect          # the CLI that does all the work
@@ -202,6 +252,8 @@ sd-redirect/
 ├── LICENSE
 └── README.md
 ```
+
+</details>
 
 ## License
 

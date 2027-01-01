@@ -318,6 +318,11 @@ migrating_active() {
 # bench_active: an SD card test (sd-bench.sh) is running
 bench_active() { [ -n "$(role_pid bench-job)" ]; }
 
+# bench_rm_tmp <card folder>: delete the SD card test's temporary files. Their name is not hidden, so that if this
+# never runs, the user can see what takes up the space. v1.1.1 and older used a hidden name.
+BENCH_TMP=sd-redirect-test.tmp
+bench_rm_tmp() { rm -f "$1/$BENCH_TMP".* "$1/.$BENCH_TMP".*; }
+
 # perms_active: permissions on the card are being checked, fixed or restored (sd-perms.sh)
 perms_active() { [ -n "$(role_pid perms-job)" ]; }
 
@@ -829,7 +834,8 @@ cmd_start() {
   while [ -z "$(sd_uuid)" ] && [ $i -lt 90 ]; do sleep 2; i=$((i + 1)); done
   [ -n "$(sd_uuid)" ] || log "no SD card mounted after 180s"
   recover_migrations
-  bench_active || rm -f /mnt/media_rw/*/.sd-redirect-test.tmp*  # left by an SD card test cut off by a reboot
+  # left by an SD card test cut off by a reboot
+  bench_active || for u in /mnt/media_rw/*; do bench_rm_tmp "$u"; done
   pin_legacy
   while read -r p u; do
     [ -n "$p" ] && [ "$u" != - ] || continue

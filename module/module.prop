@@ -1,6 +1,6 @@
 id=sd-redirect
 name=SD Redirect
-version=v1.1.1
-versionCode=10101
+version=v1.1.2
+versionCode=10102
 author=FadedAtlas
 description=Move app data to your SD card with ease.
