@@ -17,7 +17,8 @@ An APatch / KernelSU module for Android 11+ that moves an app's `Android/data` a
 SD card. The app keeps working as if its files were still on internal storage. Handy for big games that don't let
 you pick where their data goes.
 
-Works with exFAT and FAT32 cards set up as portable storage (not adopted).
+Works with SD cards set up as portable storage (not adopted): exFAT, FAT32, and Unix-style filesystems if your
+phone supports them. Of those, ext4 and f2fs are tested best; others, like ext2, ext3, btrfs or ZFS, should work too.
 
 ## Install
 
@@ -99,6 +100,22 @@ Good to know:
 - exFAT and FAT32 don't reliably store when a file was put on the card, so there the test picks the biggest files.
 - Apps can't be moved while the test runs, and the other way round.
 
+## Fix permissions
+
+On exFAT and FAT32, every app can access every file. Cards with a Unix-style filesystem (ext4, f2fs and others) store
+an owner and permissions for each file, which can lock apps out, for example after copying files with a root file
+manager or from a PC. **Fix permissions** in the **Tools** tab makes such a card behave like exFAT:
+
+- It checks the card first and shows what needs fixing. Nothing is changed until you confirm.
+- Only files and folders that need it are changed: those owned by `root` go to `media_rw` (Android's storage user), and
+  those not open to everyone get mode `777`. Everything else is left alone.
+- **Undo** puts back the owners and permissions from before the last fix.
+- Files with a line break in the name are skipped.
+
+Any app with access to the card can then read and change all files on it, as on exFAT. Android gives new files limited
+permissions, so finding some again later is normal. Data the module moves to the card gets the right permissions
+by itself.
+
 ## Command line
 
 You can do everything from a root shell too. The command isn't on `PATH`, so set up an alias first:
@@ -119,6 +136,8 @@ sd-redirect log                                    # show the log
 sd-redirect diag                                   # info for bug reports
 sd-redirect bench start --write                    # test the SD card (without --write: only read)
 sd-redirect bench progress                         # follow the test (cancel, history, show <id>)
+sd-redirect fix-perms --dry-run                    # list files with wrong permissions (without --dry-run: fix them)
+sd-redirect fix-perms --undo                       # undo the last fix
 ```
 
 Add `--replace` to `migrate` or `migrate-back` to overwrite a folder that isn't empty, and `--bg` to run it in
@@ -167,7 +186,8 @@ sd-redirect/
 ├── module/                      # zipped together with LICENSE and README.md
 │   ├── bin/
 │   │   ├── sd-redirect          # the CLI that does all the work
-│   │   └── sd-bench.sh          # SD card test, used by the CLI
+│   │   ├── sd-bench.sh          # SD card test, used by the CLI
+│   │   └── sd-perms.sh          # permission fix, used by the CLI
 │   ├── webroot/
 │   │   └── index.html           # WebUI
 │   ├── action.sh                # module action button (prints status)

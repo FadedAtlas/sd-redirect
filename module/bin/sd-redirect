@@ -1,8 +1,7 @@
 #!/system/bin/sh
 # sd-redirect - redirect Internal/Android/{data,obb}/<pkg> to <SD>/Android/{data,obb}/<pkg> with bind mounts.
 #
-# The SD card is exFAT/FAT, so its lower mount (/mnt/media_rw/<uuid>) is owned by media_rw and
-# apps cannot use it directly. Instead we bind the SD card's FUSE view of Android/data/<pkg>
+# The SD card's lower mount (/mnt/media_rw/<uuid>) is only open to media_rw, so apps cannot use it directly. Instead we bind the SD card's FUSE view of Android/data/<pkg>
 # (the same path the app gets from getExternalFilesDirs()[1]; getObbDirs()[1] for obb), where
 # MediaProvider already grants the owning app access.
 #
@@ -145,6 +144,66 @@ EOF
   load_conf
 }
 
+# ---------------------------------------------------------------- permissions on the card
+#
+# exFAT and FAT let everyone access everything. On a filesystem with real owners and modes (ext4, f2fs, ...) files can
+# lock out MediaProvider, through which apps reach the card; files written by root, like ours, often do. There, files
+# and folders should behave as on exFAT:
+#   owner root                 -> media_rw (1023:1023); any other owner stays
+#   not everyone has access    -> mode 777
+# Everything else is left alone. "Everyone has access" means rw for all, and also x for folders.
+
+# find tests, expanded unquoted: PERM_ROOT owned by root, PERM_SHUT not open to everyone, PERM_TEST either of them
+PERM_ROOT='( -type d -o -type f ) -user 0'
+PERM_SHUT='( -type d ! -perm -777 -o -type f ! -perm -666 )'
+PERM_TEST="( $PERM_ROOT -o $PERM_SHUT )"
+
+# sd_mount <uuid>: the card's "<type> <options>" from /proc/mounts; fails if it isn't mounted
+sd_mount() {
+  awk -v m="/mnt/media_rw/$1" '$2 == m { l = $3 " " $4 } END { if (l == "") exit 1; print l }' /proc/mounts
+}
+
+# unix_fs <uuid>: the card's filesystem stores owners and modes. True for any type that isn't known to only simulate
+# them, so an unusual one needs no change here.
+unix_fs() {
+  local m
+  m=$(sd_mount "$1") || return 1
+  case $m in
+    'vfat '*|'msdos '*|'exfat '*|'texfat '*|'sdfat '*|'ntfs '*|'ntfs3 '*|fuse*) return 1 ;;
+  esac
+  case ",${m#* }," in *,uid=*|*,gid=*|*,umask=*|*,fmask=*|*,dmask=*) return 1 ;; esac
+}
+
+# perm_find <find paths and options>: print the files and folders that need a change
+perm_find() { find "$@" $PERM_TEST -print; }
+
+# perm_fix <find paths and options>: change what needs it, and only that; fails if anything failed
+perm_fix() {
+  ( set -o pipefail; rc=0
+    find "$@" $PERM_ROOT -print0 | xargs -0 -r -n 200 chown -h 1023:1023 || rc=1
+    find "$@" $PERM_SHUT -print0 | xargs -0 -r -n 200 chmod 777 || rc=1
+    exit $rc )
+}
+
+# sd_open <uuid> <dir>: apply the rules to <dir> and everything below it; fails if something still needs a change
+sd_open() {
+  local left
+  unix_fs "$1" || { sd_mounted "$1"; return; }
+  perm_fix "$2" && left=$(perm_find "$2") && [ -z "$left" ]
+}
+
+# sd_mkdir <uuid> <dir>: mkdir -p on the card, with open permissions on the folders it creates (existing ones are
+# not touched). Creates all of them or none.
+sd_mkdir() {
+  local p=$2 top=
+  while [ ! -d "$p" ] && [ -n "$p" ]; do top=$p; p=${p%/*}; done
+  [ -n "$top" ] || return 0
+  mkdir -p "$2" && sd_open "$1" "$top" && return 0
+  p=$2
+  while rmdir "$p" 2>/dev/null && [ "$p" != "$top" ]; do p=${p%/*}; done
+  return 1
+}
+
 # ---------------------------------------------------------------- directories
 
 # prepare <pkg> <uuid>: make sure both ends of the bind mounts exist (data and obb)
@@ -155,7 +214,7 @@ prepare() {
 
   for k in $KINDS; do
     sd=$(sd_dir "$uuid" "$k" "$pkg")
-    [ -d "$sd" ] || mkdir -p "$sd" || { say "$pkg: cannot create $sd"; return 1; }
+    sd_mkdir "$uuid" "$sd" || { say "$pkg: cannot create $sd"; return 1; }
 
     # Normally created by the system on first use; recreate it with the usual owner/label if missing.
     int=$(int_dir "$k" "$pkg")
@@ -258,6 +317,9 @@ migrating_active() {
 
 # bench_active: an SD card test (sd-bench.sh) is running
 bench_active() { [ -n "$(role_pid bench-job)" ]; }
+
+# perms_active: permissions on the card are being checked, fixed or restored (sd-perms.sh)
+perms_active() { [ -n "$(role_pid perms-job)" ]; }
 
 # toast <text> [pkg]: show a toast with the app_process helper; with <pkg>, "{app}" becomes its label.
 # On failure the helper's exception (or the reason) goes to the log.
@@ -481,11 +543,15 @@ lock_fd() {
   case $? in 0) return 0 ;; 1) return 1 ;; *) return 0 ;; esac  # no flock binary: rely on the pid checks
 }
 
+# cmdline <pid>: a process's command line, with spaces between the arguments. Not `tr < /proc/...`: if the process ends
+# at that moment, the read fails, and some toybox versions of tr then loop forever.
+cmdline() { cat "/proc/$1/cmdline" 2>/dev/null | tr '\0' ' '; }
+
 # role_pid <daemon|supervise>: the PID from $RUN/<role>.pid if that process is still ours
 role_pid() {
   local p
   p=$(cat "$RUN/$1.pid" 2>/dev/null)
-  [ -n "$p" ] && { tr '\0' ' ' < "/proc/$p/cmdline"; } 2>/dev/null | grep -q "sd-redirect $1" && echo "$p"
+  [ -n "$p" ] && cmdline "$p" | grep -q "sd-redirect $1" && echo "$p"
 }
 daemon_pid() { role_pid daemon; }
 
@@ -561,19 +627,25 @@ check_report() {
   return 1
 }
 
-# tree_list <dir>: sorted "d <path>" / "f <size> <path>" lines describing a tree
+# stat_files <dir> <format>: stat every file below <dir>; fails if any was missed. Not `find -exec stat {} +`: some
+# toybox versions overfill the command line with many files ("Argument list too long") and skip whole batches.
+stat_files() {
+  ( set -o pipefail; cd "$1" && find . -type f -print0 | xargs -0 -r -n 200 /system/bin/stat -c "$2" )
+}
+
+# tree_list <dir>: sorted "d <path>" / "f <size> <path>" lines describing a tree; fails if the list is incomplete
 tree_list() {
-  ( cd "$1" && {
-      find . -mindepth 1 -type d | sed 's/^/d /'
-      find . -type f -exec /system/bin/stat -c 'f %s %n' {} +
-    } ) | LC_ALL=C sort
+  ( set -o pipefail
+    { ( cd "$1" && find . -mindepth 1 -type d | sed 's/^/d /' ) && stat_files "$1" 'f %s %n'; } | LC_ALL=C sort )
 }
 
 # verify_copy <src> <dst> [src name] [dst name]: both trees must have the same dirs, files and file sizes
 verify_copy() {
   local a=$RUN/verify.$$.src b=$RUN/verify.$$.dst  # per migrating shell: migrations of other apps may run at once
-  tree_list "$1" > "$a"
-  tree_list "$2" > "$b"
+  if ! tree_list "$1" > "$a" || ! tree_list "$2" > "$b"; then
+    echo "verification FAILED: could not list all files"
+    rm -f "$a" "$b"; return 1
+  fi
   if cmp -s "$a" "$b"; then
     awk '$1 == "f" { n++; s += $2 } END { printf "verified %d files, %.0f bytes\n", n, s }' "$a"
     rm -f "$a" "$b"; return 0
@@ -704,7 +776,18 @@ kill_desc() {
 job_alive() {  # job_alive <pkg>: the detached `migrate --bg` job of <pkg> is still running
   local p
   p=$(cat "$RUN/mjob.$1.pid" 2>/dev/null)
-  [ -n "$p" ] && { tr '\0' ' ' < "/proc/$p/cmdline"; } 2>/dev/null | grep -q "sd-redirect migrate-job $1 "
+  [ -n "$p" ] && cmdline "$p" | grep -q "sd-redirect migrate-job $1 "
+}
+
+# bench_migrating: print the first app that is being moved; fails if there is none
+bench_migrating() {
+  local f p
+  for f in "$RUN"/migrating.* "$RUN"/mjob.*.pid; do
+    [ -e "$f" ] || continue
+    p=${f#"$RUN"/migrating.}; p=${p#"$RUN"/mjob.}; p=${p%.pid}
+    if migrating_active "$p" || job_alive "$p"; then echo "$p"; return 0; fi
+  done
+  return 1
 }
 
 # migrate_claim <pkg>: make sure no migration of <pkg> is running and hold flock on $RUN/mlock.<pkg> (fd 7) until
@@ -713,6 +796,7 @@ job_alive() {  # job_alive <pkg>: the detached `migrate --bg` job of <pkg> is st
 migrate_claim() {
   local i=0
   bench_active && { echo "an SD card test is running; wait for it or cancel it first"; return 1; }
+  perms_active && { echo "permissions on the SD card are being checked or fixed; wait for that or cancel it first"; return 1; }
   exec 7>"$RUN/mlock.$1"
   # busybox/toybox flock have no -w, so wait up to 10 s by retrying -n
   until lock_fd 7; do
@@ -841,10 +925,12 @@ cmd_check() {
   return $rc
 }
 
-# kb_need <dir> <cluster bytes>: KB a tree takes when every file and folder occupies whole clusters
+# kb_need <dir> <cluster bytes>: KB a tree takes when every file and folder occupies whole clusters;
+# fails if not every file could be counted
 kb_need() {
-  { find "$1" -mindepth 1 -type d | sed 's/.*/0/'; find "$1" -type f -exec /system/bin/stat -c %s {} +; } \
-    | awk -v c="$2" '{ n += (int(($1 + c - 1) / c) + ($1 == 0)) * c } END { printf "%.0f", n / 1024 }'
+  ( set -o pipefail
+    { find "$1" -mindepth 1 -type d | sed 's/.*/0/' && stat_files "$1" %s; } \
+      | awk -v c="$2" '{ n += (int(($1 + c - 1) / c) + ($1 == 0)) * c } END { printf "%.0f", n / 1024 }' )
 }
 add_kb() { awk -v a="$1" -v b="$2" 'BEGIN { printf "%.0f", (a > 0 ? a : 0) + (b > 0 ? b : 0) }'; }
 
@@ -875,7 +961,7 @@ verify_kinds() {
 
 # migrate <pkg> [--delete] [--replace]: copy internal data and obb to the SD card, verify, optionally delete
 cmd_migrate() {
-  local a pkg= del= replace= bg= uuid k in out ins= full= cl need avail base cprc cout crc vout ok=
+  local a pkg= del= replace= bg= uuid k in out ins= full= cl n need avail base cprc cout crc vout ok=
   for a in "$@"; do
     case $a in
       --delete) del=1 ;;
@@ -951,7 +1037,11 @@ cmd_migrate() {
   fi
 
   for k in $KINDS; do
-    mkdir -p "$out/$k/$pkg"
+    if ! sd_mkdir "$uuid" "$out/$k/$pkg"; then
+      echo "could not create $out/$k/$pkg. Nothing was changed."
+      [ "$MODE" = global ] && global_on "$pkg" "$uuid" >/dev/null
+      return 1
+    fi
     [ -n "$(ls -A "$out/$k/$pkg" 2>/dev/null)" ] && full="$full $out/$k/$pkg"
   done
   if [ -n "$full" ] && [ -z "$replace" ]; then
@@ -966,12 +1056,20 @@ cmd_migrate() {
   cl=$(/system/bin/stat -f -c %S "/mnt/media_rw/$uuid" 2>/dev/null)
   [ -n "$cl" ] && [ "$cl" -gt 0 ] 2>/dev/null || cl=131072
   need=0
-  for k in $ins; do need=$(add_kb "$need" "$(kb_need "$in/$k/$pkg" "$cl")"); done
+  for k in $ins; do
+    n=$(kb_need "$in/$k/$pkg" "$cl") || { need=; break; }
+    need=$(add_kb "$need" "$n")
+  done
   avail=$(df -k "/mnt/media_rw/$uuid" | awk 'NR == 2 { print $4 }')
   [ -n "$replace" ] && avail=$(add_kb "$avail" "$(du_kinds "$out" "$pkg")")
   if cancelled; then  # also catches a killed size scan, which leaves $need short
     [ "$MODE" = global ] && global_on "$pkg" "$uuid" >/dev/null
     say "$pkg: migration cancelled, nothing was changed"; return 4
+  fi
+  if [ -z "$need" ]; then
+    echo "could not calculate the size: not all files could be read. Nothing was changed."
+    [ "$MODE" = global ] && global_on "$pkg" "$uuid" >/dev/null
+    return 1
   fi
   if awk -v n="$need" -v a="$avail" 'BEGIN { exit !(n >= a) }'; then
     echo "not enough space on SD: need ${need} KB, available ${avail} KB. Nothing was changed."
@@ -998,6 +1096,11 @@ cmd_migrate() {
     mphase verify
     vout=$(verify_kinds "$in" "$out" "$pkg" "$ins") && ok=1
     cancelled || echo "$vout"
+  fi
+  if [ -n "$ok" ] && ! cancelled; then
+    for k in $ins; do  # cp ran as root: open the files to everyone, as they would be on exFAT
+      sd_open "$uuid" "$out/$k/$pkg" || { ok=; cancelled || echo "could not set the permissions of the $k files on the SD card"; }
+    done
   fi
   if [ -z "$ok" ] || cancelled; then
     mphase cleanup
@@ -1033,7 +1136,7 @@ cmd_migrate() {
 # give the files to the app, then stop the redirect and delete the SD copy. Until verification succeeds the SD
 # copy is untouched and the redirect stays; failing or cancelling only removes the partial internal copy.
 cmd_migrate_back() {
-  local a pkg= replace= bg= uuid k in out outs= full= auid gid cl need avail base cprc vout ok= restore
+  local a pkg= replace= bg= uuid k in out outs= full= auid gid cl n need avail base cprc vout ok= restore
   for a in "$@"; do
     case $a in
       --replace) replace=1 ;;
@@ -1106,10 +1209,17 @@ cmd_migrate_back() {
   cl=$(/system/bin/stat -f -c %S /data 2>/dev/null)
   [ -n "$cl" ] && [ "$cl" -gt 0 ] 2>/dev/null || cl=4096
   need=0
-  for k in $outs; do need=$(add_kb "$need" "$(kb_need "$out/$k/$pkg" "$cl")"); done
+  for k in $outs; do
+    n=$(kb_need "$out/$k/$pkg" "$cl") || { need=; break; }
+    need=$(add_kb "$need" "$n")
+  done
   avail=$(df -k /data | awk 'NR == 2 { print $4 }')
   [ -n "$replace" ] && avail=$(add_kb "$avail" "$(du_kinds "$in" "$pkg")")
   if cancelled; then eval "$restore"; say "$pkg: moving back cancelled, nothing was changed"; return 4; fi
+  if [ -z "$need" ]; then
+    echo "could not calculate the size: not all files could be read. Nothing was changed."
+    eval "$restore"; return 1
+  fi
   # keep 1 GB free: a full /data breaks Android itself
   if awk -v n="$need" -v a="$avail" 'BEGIN { exit !(n + 1048576 >= a) }'; then
     echo "not enough internal storage: need ${need} KB plus 1 GB to spare, available ${avail} KB. Nothing was changed."
@@ -1175,9 +1285,9 @@ cmd_migrate_back() {
 # entries, then delete the main/patch OBB versions the new files supersede (main.<version>.<pkg>.obb). Each move is
 # a rename on the card, so a file is either old or new, never half-written. Safe to run again after an interruption.
 obb_commit() {
-  local dst=$1/$3 stage=$2 lst=$RUN/obbcommit.$3 f rc=0
+  local dst=$1/$3 stage=$2 lst=$RUN/obbcommit.$3 f rc=0 uuid=${1#/mnt/media_rw/}
   [ -d "$stage" ] || return 0
-  mkdir -p "$dst" || return 1
+  sd_mkdir "${uuid%%/*}" "$dst" || return 1
   ( cd "$stage" && find . -mindepth 1 -maxdepth 1 ) | sed 's|^\./||' > "$lst"
   while IFS= read -r f; do
     [ -n "$f" ] || continue
@@ -1274,9 +1384,13 @@ cmd_migrate_obb() {
   mphase space
   cl=$(/system/bin/stat -f -c %S "/mnt/media_rw/$uuid" 2>/dev/null)
   [ -n "$cl" ] && [ "$cl" -gt 0 ] 2>/dev/null || cl=131072
-  need=$(kb_need "$in" "$cl")
+  need=$(kb_need "$in" "$cl") || need=
   avail=$(df -k "/mnt/media_rw/$uuid" | awk 'NR == 2 { print $4 }')
   if cancelled; then eval "$restore"; say "$pkg: moving new OBB files cancelled, nothing was changed"; return 4; fi
+  if [ -z "$need" ]; then
+    echo "could not calculate the size: not all files could be read. Nothing was changed."
+    eval "$restore"; return 1
+  fi
   if awk -v n="$need" -v a="$avail" 'BEGIN { exit !(n >= a) }'; then
     echo "not enough space on SD: need ${need} KB, available ${avail} KB. Nothing was changed."
     eval "$restore"; return 1
@@ -1284,7 +1398,7 @@ cmd_migrate_obb() {
 
   # Until verification only the staging folder changes; failing or cancelling deletes it.
   rm -rf "$stage"
-  mkdir -p "$stage" || { echo "could not create $stage"; eval "$restore"; return 1; }
+  sd_mkdir "$uuid" "$sdo" && mkdir -p "$stage" || { echo "could not create $stage"; eval "$restore"; return 1; }
   cprc=130
   if ! cancelled; then
     echo "== copying ${need} KB: Android/obb -> SD $uuid"
@@ -1299,6 +1413,9 @@ cmd_migrate_obb() {
     mphase verify
     vout=$(verify_copy "$in" "$stage") && ok=1
     cancelled || echo "obb: $vout"
+  fi
+  if [ -n "$ok" ] && ! cancelled; then  # as in cmd_migrate
+    sd_open "$uuid" "$stage" || { ok=; cancelled || echo "could not set the permissions of the files on the SD card"; }
   fi
   if [ -z "$ok" ] || cancelled; then
     mphase cleanup
@@ -1341,6 +1458,7 @@ cmd_reset() {
     migrating_active "$p" && { echo "a migration of $p is running; cancel it first"; return 1; }
   done
   bench_active && { echo "an SD card test is running; cancel it first"; return 1; }
+  perms_active && { echo "permissions on the SD card are being checked or fixed; cancel that first"; return 1; }
   stop_daemon  # first, so it can't re-mount the apps stopped below
   while read -r p u; do
     [ -n "$p" ] || continue
@@ -1530,7 +1648,9 @@ EOF
     done
   done
   # an SD card test, running or finished but not yet --clear'ed
-  printf '],"test":%s}\n' "$([ -f "$RUN/bench-job.pid" ] && echo true || echo false)"
+  printf '],"test":%s' "$([ -f "$RUN/bench-job.pid" ] && echo true || echo false)"
+  # the same for a permission check or fix
+  printf ',"perms":%s}\n' "$([ -f "$RUN/perms-job.pid" ] && echo true || echo false)"
 }
 
 cmd_diag() {
@@ -1655,6 +1775,13 @@ usage: sd-redirect <command>
                              --write    also write, read back and delete 10 GB of temporary data
   bench progress | cancel | history | show <id>
                              follow or stop the test, list earlier results
+  fix-perms [--dry-run|--undo]
+                             give apps access to everything on a card with Unix permissions (ext4, f2fs, ...);
+                             changes only what needs it
+                             --dry-run  only list it
+                             --undo     restore the owners and modes from before the last fix
+  perms start | progress [--clear] | apply | cancel | undo
+                             the same in separate steps in the background (used by the WebUI)
   test-toast <start|missing|migrating> [pkg]
                              show the start / SD-missing / migration toast now (for debugging)
   log                        show the log
@@ -1685,6 +1812,9 @@ case $1 in
   save) cmd_save "$2" "$3" ;;
   bench) . "${SELF%/*}/sd-bench.sh"; cmd_bench "$2" "$3" ;;
   bench-job) . "${SELF%/*}/sd-bench.sh"; bench_job "$2" "$3"; rc=$?; echo "$rc" > "$RUN/bench.rc" ;;
+  fix-perms) . "${SELF%/*}/sd-perms.sh"; cmd_fix_perms "$2" ;;
+  perms) . "${SELF%/*}/sd-perms.sh"; cmd_perms "$2" "$3" ;;
+  perms-job) . "${SELF%/*}/sd-perms.sh"; perms_job "$2" "$3"; rc=$?; echo "$rc" > "$RUN/perms.rc" ;;
   test-toast) cmd_test_toast "$2" "$3" ;;
   log) cat "$LOG" ;;
   *) usage ;;

@@ -33,17 +33,6 @@ B_KEEP=50         # results to keep
 BENCH=$DATA_DIR/bench
 BR=$RUN/bench
 
-# bench_migrating: print the first app that is being moved; fails if there is none
-bench_migrating() {
-  local f p
-  for f in "$RUN"/migrating.* "$RUN"/mjob.*.pid; do
-    [ -e "$f" ] || continue
-    p=${f#"$RUN"/migrating.}; p=${p#"$RUN"/mjob.}; p=${p%.pid}
-    if migrating_active "$p" || job_alive "$p"; then echo "$p"; return 0; fi
-  done
-  return 1
-}
-
 # ---------------------------------------------------------------- measuring
 
 meta() { echo "$*" >> "$BR.meta"; }
@@ -397,6 +386,7 @@ bench_start() {
   exec 8>"$RUN/benchlock"
   lock_fd 8 || { echo "A test is already starting."; return 1; }
   bench_active && { echo "A test is already running."; return 1; }
+  perms_active && { echo "Permissions are being checked or fixed. Wait for that or cancel it first."; return 1; }
   if p=$(bench_migrating); then echo "$p is being moved. Try again when that is done."; return 1; fi
   bench_room "$DATA_DIR" "$B_DATA_MB" || {
     echo "Internal storage is almost full (${FREE_MB:-0} MB free). The test needs $B_DATA_MB MB there to save its results."

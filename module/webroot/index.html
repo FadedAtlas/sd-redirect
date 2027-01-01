@@ -134,7 +134,7 @@
 
 <div class="tabs" role="tablist">
   <button role="tab" data-tab="apps" class="on" aria-selected="true">Apps</button>
-  <button role="tab" data-tab="tools" aria-selected="false">Tools<span class="dot" id="tools-dot" title="SD card test running" hidden></span></button>
+  <button role="tab" data-tab="tools" aria-selected="false">Tools<span class="dot" id="tools-dot" title="Running or waiting for you" hidden></span></button>
 </div>
 
 <main id="tab-apps">
@@ -185,6 +185,21 @@
 </div>
 <div id="test-result"></div>
 <div id="test-history"></div>
+
+<h2>Fix permissions</h2>
+<div class="card stack">
+  <p>Fixes files and folders that apps can't open or change, on SD cards formatted as ext4, f2fs or similar.
+    exFAT and FAT32 cards don't need this.</p>
+  <p class="sub">Checks the card first and asks before changing anything. Only what needs it is changed.</p>
+  <div class="btns" id="perms-setup"><button class="primary" id="btn-perms">Fix permissions</button></div>
+  <div class="prog stack" id="perms-run" hidden>
+    <div class="bar ind"><i></i></div>
+    <div class="row"><div class="sub grow prog-text"></div>
+      <button class="danger" id="btn-perms-cancel">Cancel</button></div>
+    <p class="sub">You can close this page, it keeps running.</p>
+  </div>
+  <div id="perms-result" class="stack" hidden></div>
+</div>
 </main>
 
 <div class="page" id="settings" hidden>
@@ -272,7 +287,7 @@ async function loadPackages() {
 }
 
 // ---------------------------------------------------------------- state
-let status = { mode: 'ns', daemon: false, sd: [], apps: [], jobs: [], sdData: [], test: false };
+let status = { mode: 'ns', daemon: false, sd: [], apps: [], jobs: [], sdData: [], test: false, perms: false };
 let packages = [];
 const jobs = new Map();  // pkg -> last progress { st, rc, phase, done, total }, while a migration is followed
 const labelOf = pkg => packages.find(a => a.pkg === pkg)?.label || pkg;
@@ -308,6 +323,7 @@ async function refreshStatus() {
   render();
   if (jobs.size) pollJobs();
   if (status.test) pollTest();
+  if (status.perms) pollPerms();
 }
 
 // ---------------------------------------------------------------- dialogs
@@ -793,7 +809,7 @@ function stepTable(sum, samples) {
 function renderTest() {
   $('test-setup').hidden = !!test;
   $('test-run').hidden = !test;
-  $('tools-dot').hidden = !test;
+  updateDot();
   if (test) return showTestProgress();
   const box = $('test-result');
   if (!shown) box.innerHTML = '';
@@ -862,6 +878,7 @@ async function showTest(id) {
 
 async function startTest() {
   if (jobs.size) return toast('Wait until the app is moved');
+  if (perms) return toast('Wait until the permissions are checked');
   if (test) return;
   const r = await busy('Starting…', () => cli(`bench start${$('test-write').checked ? ' --write' : ''}`));
   if (!r.ok) return showOutput("The test can't start", r.out);
@@ -913,6 +930,103 @@ async function cancelTest() {
   if (test) { test.cancelling = true; showTestProgress(); }
 }
 
+// ---------------------------------------------------------------- fix permissions (Tools tab)
+let perms = null;        // the running job: { phase, done, total, cancelling }
+let permsAsk = null;     // a finished check waiting for the user's answer
+let permsAsking = false;  // its dialog is open
+let permsPolling = false;
+
+const updateDot = () => { $('tools-dot').hidden = !(test || perms || permsAsk); };
+
+function renderPerms() {
+  updateDot();
+  $('perms-setup').hidden = !!perms;
+  $('perms-run').hidden = !perms;
+  if (!perms) return;
+  const bar = $('perms-run').querySelector('.bar'), known = perms.total > 0;
+  bar.classList.toggle('ind', !known);
+  bar.firstElementChild.style.width = known ? `${Math.floor(perms.done * 100 / perms.total)}%` : '';
+  $('perms-run').querySelector('.prog-text').textContent = perms.cancelling ? 'Cancelling…'
+    : { scan: 'Checking…', fix: 'Fixing…', undo: 'Undoing…' }[perms.phase] || perms.phase;
+  $('btn-perms-cancel').hidden = !!perms.cancelling;
+}
+
+function showPermsResult(text, r = {}) {
+  const box = $('perms-result');
+  box.hidden = !text;
+  box.innerHTML = !text ? '' : `<p>${esc(text)}</p>${r.more ? `<details class="sub"><summary>Details</summary><pre>${esc(r.more)}</pre></details>` : ''}${
+    r.undo ? '<div class="btns"><button data-act="undo">Undo</button></div>' : ''}`;
+}
+
+// runPerms: start, apply or undo; the job runs detached
+async function runPerms(cmd) {
+  if (jobs.size) return toast('Wait until the app is moved');
+  if (test) return toast('SD card test in progress');
+  if (perms || permsPolling) return;
+  const r = await busy('Starting…', () => cli(`perms ${cmd}`));
+  if (!r.ok) return showOutput("Permissions can't be fixed now", r.out);
+  showPermsResult('');
+  await pollPerms();
+}
+
+async function pollPerms() {
+  if (permsPolling || permsAsk || permsAsking) return;
+  permsPolling = true;
+  let end = null;
+  try {
+    while (!end) {
+      const [head, ...rest] = ((await exec(`${CLI} perms progress`)).stdout || '').split('\n');
+      const [st, rc, phase, done, total] = head.trim().split(/\s+/);
+      if (st !== 'running') { end = { st, rc, phase, out: rest.join('\n') }; break; }
+      perms = { ...perms, phase, done: +done, total: +total };
+      renderPerms();
+      await sleep(700);
+    }
+  } finally { permsPolling = false; perms = null; status.perms = false; }
+  let res = null;
+  try { res = JSON.parse(end.out); } catch {}
+  if (end.st === 'done' && end.rc === '0' && end.phase === 'scan' && res?.fix > 0) {
+    permsAsk = res;  // the result stays on the phone until it's answered
+    renderPerms();
+    if (!$('tab-tools').hidden) askPerms();
+    return;
+  }
+  if (end.st !== 'none') await cli('perms progress --clear');
+  renderPerms();
+  if (res) showPermsResult(res.text, res);
+  else if (end.st === 'died') showOutput('Fixing permissions stopped unexpectedly', end.out);
+  else if (end.st === 'done') showOutput('Fixing permissions failed', end.out);
+}
+
+async function askPerms() {
+  if (!permsAsk || permsAsking) return;
+  const r = permsAsk, n = x => x.toLocaleString('en-US');
+  permsAsking = true;
+  const split = r.blocked < 0 ? '' : r.blocked ? ` (${n(r.blocked)} blocked, ${n(r.fix - r.blocked)} not open to everyone)` : ' (not open to everyone)';
+  const apps = r.apps.sort((a, b) => b[1] - a[1]).map(([pkg, c]) =>
+    `<tr><td>${esc(pkg ? labelOf(pkg) : 'Other files')}</td><td>${n(c)}</td></tr>`).join('');
+  const ok = await dialog('Fix permissions?',
+    `<div class="stack"><div><b>${n(r.fix)}</b> of ${n(r.all)} items need fixing${split}.</div>
+     <table class="steps">${apps}</table>
+     <details><summary>Show paths</summary><pre>${esc(r.paths.join('\n'))}${r.fix > r.paths.length ? `\n… and ${n(r.fix - r.paths.length)} more` : ''}</pre></details>
+     ${r.skipped ? `<div class="sub">${n(r.skipped)} more can't be fixed here: the name contains a line break.</div>` : ''}
+     <div class="sub">Android gives new files limited permissions, so finding some again later is normal.</div></div>`,
+    [{ text: 'Cancel', value: false }, { text: 'Fix', cls: 'primary', value: true }]);
+  if (!ok) await cli('perms progress --clear');
+  permsAsk = null; permsAsking = false;
+  renderPerms();
+  if (ok) await runPerms('apply');
+}
+
+async function cancelPerms() {
+  if (!perms) return;
+  const r = await cli('perms cancel');
+  if (r.ok && perms) { perms.cancelling = true; renderPerms(); }
+}
+$('btn-perms').onclick = () => permsAsk ? askPerms() : runPerms('start');
+$('btn-perms-cancel').onclick = cancelPerms;
+$('perms-result').addEventListener('click', e => { if (e.target.dataset.act === 'undo') runPerms('undo'); });
+
 function showTab(name) {
   for (const b of document.querySelectorAll('.tabs button')) {
     b.classList.toggle('on', b.dataset.tab === name);
@@ -921,7 +1035,7 @@ function showTab(name) {
   $('tab-apps').hidden = name !== 'apps';
   $('tab-tools').hidden = name !== 'tools';
   window.scrollTo(0, 0);
-  if (name === 'tools') renderTest();  // the graph needs the visible width
+  if (name === 'tools') { renderTest(); askPerms(); }  // the graph needs the visible width
 }
 document.querySelector('.tabs').addEventListener('click', e => {
   const b = e.target.closest('button');
@@ -945,6 +1059,7 @@ $('apps').addEventListener('click', e => {
   if (!item) return;
   e.preventDefault();
   if (test) return toast('SD card test in progress');
+  if (perms) return toast('Wait until the permissions are checked');
   const pkg = item.dataset.pkg;
   if (jobs.has(pkg)) return toast('Migration in progress');
   status.apps.some(a => a.pkg === pkg) ? removeApp(pkg) : addApp(pkg);
@@ -953,6 +1068,7 @@ $('configured').addEventListener('click', e => {
   const btn = e.target.closest('button[data-act]');
   if (!btn) return;
   if (test) return toast('SD card test in progress');
+  if (perms) return toast('Wait until the permissions are checked');
   const pkg = btn.closest('[data-pkg]').dataset.pkg;
   const act = { migrate, obb: migrateObb, remove: removeApp, cancel: cancelMigration }[btn.dataset.act];
   act?.(pkg);
@@ -989,6 +1105,7 @@ $('btn-diag').onclick = async () =>
 $('btn-reset').onclick = async () => {
   if (jobs.size) return toast('Cancel the running migration first');
   if (test) return toast('Cancel the SD card test first');
+  if (perms) return toast('Wait until the permissions are checked');
   const ok = await dialog('Clear module data?',
     `<p>Like clearing an Android app's data: the module goes back to a fresh install.</p>
      <ul>
@@ -1073,7 +1190,29 @@ function mockBench(cmd) {
   }
   return out('ok');
 }
+// permissions: #fine in the URL finds nothing to fix, #waiting starts with an unanswered check
+let mockPerm = location.hash === '#waiting' ? { phase: 'scan', t0: 0 } : null;
+function mockPerms(cmd) {
+  const out = stdout => ({ errno: 0, stderr: '', stdout });
+  const phase = { start: 'scan', apply: 'fix', undo: 'undo' }[cmd.match(/ perms (\w+)/)[1]];
+  if (phase) mockPerm = { phase, t0: Date.now() };
+  if (cmd.includes(' cancel')) mockPerm.cancelled = true;
+  if (!cmd.includes(' progress')) return out('ok');
+  const m = mockPerm, total = m?.phase === 'scan' ? 0 : 463;
+  if (!m) return out('none - scan 0 0');
+  const t = (Date.now() - m.t0) / 3000;
+  if (t < 1 && !m.cancelled) return out(`running - ${m.phase} ${Math.round(t * total)} ${total}`);
+  if (cmd.includes('--clear')) mockPerm = null;
+  const res = m.cancelled ? { text: 'Cancelled, nothing was changed.' }
+    : m.phase === 'fix' ? { text: 'Fixed 463 items.', fixed: 463, failed: 0, undo: true, more: '' }
+    : m.phase === 'undo' ? { text: 'Undone: 463 items.', undo: false }
+    : location.hash === '#fine' ? { text: 'Nothing to fix: apps can access all 104197 items.', all: 104197, fix: 0 }
+    : { text: '', all: 104197, fix: 463, skipped: 0, blocked: 10, apps: [['com.example.game', 400], ['', 53], ['com.example.music', 10]],
+        paths: Array.from({ length: 200 }, (_, i) => `Android/data/com.example.game/files/save <${i}>.dat`) };
+  return out(`done ${m.cancelled ? 4 : 0} ${m.phase} 0 0\n${JSON.stringify(res)}`);
+}
 function mockExec(cmd) {
+  if (cmd.includes(' perms ')) return mockPerms(cmd);
   if (cmd.includes(' bench ')) return mockBench(cmd.replace(' 2>&1', ''));
   if (cmd.includes(' save bench ')) return { errno: 0, stderr: '', stdout: 'Saved to Download/sd-redirect_sd-test_20261231-120000.log' };
   const save = cmd.match(/ save (log|diag)$/);
@@ -1088,6 +1227,7 @@ function mockExec(cmd) {
       { pkg: 'org.example.maps', uuid: '9F8E-7D6C', sdKB: -1, intKB: 512, sdEmpty: true, state: 'nosd', procs: 0, redirected: 0 },
     ],
     jobs: mockJob ? [mockJob.pkg] : [],
+    perms: !!mockPerm,
     sdData: ['com.example.game', 'com.example.music'],
   }) };
   if (cmd.includes(' check com.example.music')) return { errno: 1, stderr: '', stdout:
